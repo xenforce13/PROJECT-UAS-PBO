@@ -11,6 +11,10 @@ export function calculatePrice(
   return Math.round(weight * service.pricePerKg) + (express ? tariffs.expressFee : 0);
 }
 
+export function calculateDiscount(amount: number, discountPercent: number) {
+  return Math.round(amount * discountPercent / 100);
+}
+
 export function validateTransaction(input: unknown): {
   ok: true;
   value: { customerName: string; phone: string; notes: string; serviceId: ServiceId; weight: number; express: boolean };

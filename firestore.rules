@@ -1,0 +1,311 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Database: Standard Edition (default) Cloud Firestore
+// Authentication: Firebase Auth users registered in the cashier allowlist
+//
+// Collection: transactions
+// Document ID: {transactionId} (must match data.id, string 1..100 chars)
+// Access: Private cashier ledger (read, create, update by allowlisted cashiers; delete forbidden)
+// Fields:
+//   - id: string (required, immutable, == transactionId, 1..100 chars)
+//   - trackingCode: string (required, immutable, regex ^[0-9]{6}$)
+//   - customerName: string (required, immutable, 1..80 chars)
+//   - phone: string (optional, immutable, <= 20 chars)
+//   - notes: string (optional, immutable, <= 250 chars)
+//   - serviceId: string (required, immutable, in ['cuci-setrika', 'cuci-kering', 'setrika'])
+//   - serviceName: string (required, immutable, 1..100 chars)
+//   - weight: number (required, immutable, > 0)
+//   - express: bool (required, immutable)
+//   - unitRate: int (required, immutable, >= 0)
+//   - expressFee: int (required, immutable, >= 0)
+//   - subtotal: int (required, immutable, >= 0)
+//   - discountPercent: int (required, immutable, 0..100)
+//   - discountAmount: int (required, immutable, >= 0)
+//   - total: int (required, immutable, >= 0)
+//   - workStatus: string (required; create == 'Diproses'; update unchanged or 'Diproses' -> 'Selesai')
+//   - paymentStatus: string (required; create == 'Belum Bayar'; update unchanged or 'Belum Bayar' -> 'Lunas')
+//   - paymentMethod: string (forbidden when paymentStatus == 'Belum Bayar'; required in ['Tunai', 'QRIS', 'Transfer'] when paymentStatus == 'Lunas')
+//   - createdAt: string (required, immutable, 1..50 chars)
+//
+// Collection: tracking
+// Document ID: {trackingCode} (6-digit numeric string matching ^[0-9]{6}$)
+// Access: Public single-document get by 6-digit code; list/create/update by allowlisted cashiers; delete forbidden
+// Fields (publicly readable via get; contains no PII such as phone/notes/financials):
+//   - customerName: string (required, immutable, 1..80 chars)
+//   - status: string (required; in ['Diproses', 'Selesai']; update unchanged or 'Diproses' -> 'Selesai')
+//   - serviceName: string (required, immutable, 1..100 chars)
+//   - createdAt: string (required, immutable, 1..50 chars)
+//
+// Collection: settings
+// Document ID: tariffs (only docId == 'tariffs' is accessible)
+// Access: Read, create, update by allowlisted cashiers; delete forbidden
+// Fields:
+//   - services: list of 3 maps, each with only keys ['id', 'name', 'pricePerKg']:
+//       - id: string (distinct across the 3 items, in ['cuci-setrika', 'cuci-kering', 'setrika'])
+//       - name: string (1..100 chars)
+//       - pricePerKg: int (>= 0)
+//   - expressFee: int (required, >= 0)
+//   - discountPercent: int (required, 0..100)
+//
+// Collection: cashiers
+// Document ID: verified Firebase Authentication email
+// Access: Cashier can read their own allowlist record; client writes forbidden
+// Fields:
+//   - email: string (must match the verified Firebase Auth email)
+//   - enabled: bool (must be true for cashier access)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Cashier access is granted only to verified emails explicitly present in the allowlist.
+    function isCashier() {
+      return isAuthenticated() &&
+        'email' in request.auth.token &&
+        request.auth.token.email != null &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() > 0 &&
+        request.auth.token.email_verified == true &&
+        exists(/databases/$(database)/documents/cashiers/$(request.auth.token.email)) &&
+        get(/databases/$(database)/documents/cashiers/$(request.auth.token.email)).data.email == request.auth.token.email &&
+        get(/databases/$(database)/documents/cashiers/$(request.auth.token.email)).data.enabled == true;
+    }
+
+    // Check if the document ID belongs to the authenticated user (standard helper)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify UID hasn't been tampered with on create (standard helper)
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure UID field is not modified on update (standard helper)
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate that all required fields exist
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate string type and inclusive length bounds
+    function validStringLength(data, field, minLen, maxLen) {
+      return data[field] is string &&
+        data[field].size() >= minLen &&
+        data[field].size() <= maxLen;
+    }
+
+    // Validate optional string (if present, must be string within max length)
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Validate that specified immutable fields were not added, removed, or modified
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in both create and update)
+    // ===============================================================
+
+    function isValidTransaction(transactionId, data) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'trackingCode', 'customerName', 'phone', 'notes',
+          'serviceId', 'serviceName', 'weight', 'express',
+          'unitRate', 'expressFee', 'subtotal', 'discountPercent',
+          'discountAmount', 'total', 'workStatus', 'paymentStatus',
+          'paymentMethod', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'trackingCode', 'customerName', 'serviceId', 'serviceName',
+          'weight', 'express', 'unitRate', 'expressFee', 'subtotal',
+          'discountPercent', 'discountAmount', 'total', 'workStatus',
+          'paymentStatus', 'createdAt'
+        ]) &&
+        validStringLength(data, 'id', 1, 100) &&
+        data.id == transactionId &&
+        data.trackingCode is string &&
+        data.trackingCode.matches('^[0-9]{6}$') &&
+        validStringLength(data, 'customerName', 1, 80) &&
+        isValidOptionalString(data, 'phone', 20) &&
+        isValidOptionalString(data, 'notes', 250) &&
+        data.serviceId is string &&
+        data.serviceId in ['cuci-setrika', 'cuci-kering', 'setrika'] &&
+        validStringLength(data, 'serviceName', 1, 100) &&
+        data.weight is number && data.weight > 0 &&
+        data.express is bool &&
+        data.unitRate is int && data.unitRate >= 0 &&
+        data.expressFee is int && data.expressFee >= 0 &&
+        data.subtotal is int && data.subtotal >= 0 &&
+        data.discountPercent is int && data.discountPercent >= 0 && data.discountPercent <= 100 &&
+        data.discountAmount is int && data.discountAmount >= 0 &&
+        data.total is int && data.total >= 0 &&
+        data.workStatus is string &&
+        data.workStatus in ['Diproses', 'Selesai'] &&
+        data.paymentStatus is string &&
+        data.paymentStatus in ['Belum Bayar', 'Lunas'] &&
+        (
+          (data.paymentStatus == 'Belum Bayar' && !('paymentMethod' in data)) ||
+          (data.paymentStatus == 'Lunas' &&
+            'paymentMethod' in data &&
+            data.paymentMethod is string &&
+            data.paymentMethod in ['Tunai', 'QRIS', 'Transfer'])
+        ) &&
+        validStringLength(data, 'createdAt', 1, 50);
+    }
+
+    function isValidTransactionCreate(transactionId) {
+      return isValidTransaction(transactionId, request.resource.data) &&
+        hasOnlyAllowedFields(request.resource.data, [
+          'id', 'trackingCode', 'customerName', 'phone', 'notes',
+          'serviceId', 'serviceName', 'weight', 'express',
+          'unitRate', 'expressFee', 'subtotal', 'discountPercent',
+          'discountAmount', 'total', 'workStatus', 'paymentStatus',
+          'createdAt'
+        ]) &&
+        request.resource.data.workStatus == 'Diproses' &&
+        request.resource.data.paymentStatus == 'Belum Bayar';
+    }
+
+    function isValidTransactionUpdate(transactionId) {
+      return isValidTransaction(transactionId, request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'workStatus', 'paymentStatus', 'paymentMethod'
+        ]) &&
+        areImmutableFieldsUnchanged([
+          'id', 'trackingCode', 'customerName', 'phone', 'notes',
+          'serviceId', 'serviceName', 'weight', 'express',
+          'unitRate', 'expressFee', 'subtotal', 'discountPercent',
+          'discountAmount', 'total', 'createdAt'
+        ]) &&
+        (
+          request.resource.data.workStatus == resource.data.workStatus ||
+          (resource.data.workStatus == 'Diproses' && request.resource.data.workStatus == 'Selesai')
+        ) &&
+        (
+          (
+            request.resource.data.paymentStatus == resource.data.paymentStatus &&
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['paymentMethod'])
+          ) ||
+          (
+            resource.data.paymentStatus == 'Belum Bayar' &&
+            request.resource.data.paymentStatus == 'Lunas' &&
+            'paymentMethod' in request.resource.data &&
+            request.resource.data.paymentMethod in ['Tunai', 'QRIS', 'Transfer']
+          )
+        );
+    }
+
+    function isValidTracking(trackingCode, data) {
+      return trackingCode.matches('^[0-9]{6}$') &&
+        hasOnlyAllowedFields(data, ['customerName', 'status', 'serviceName', 'createdAt']) &&
+        hasRequiredFields(data, ['customerName', 'status', 'serviceName', 'createdAt']) &&
+        validStringLength(data, 'customerName', 1, 80) &&
+        data.status is string &&
+        data.status in ['Diproses', 'Selesai'] &&
+        validStringLength(data, 'serviceName', 1, 100) &&
+        validStringLength(data, 'createdAt', 1, 50);
+    }
+
+    function isValidTrackingUpdate(trackingCode) {
+      return isValidTracking(trackingCode, request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+        areImmutableFieldsUnchanged(['customerName', 'serviceName', 'createdAt']) &&
+        (
+          request.resource.data.status == resource.data.status ||
+          (resource.data.status == 'Diproses' && request.resource.data.status == 'Selesai')
+        );
+    }
+
+    function isValidTariffService(item) {
+      return item is map &&
+        hasOnlyAllowedFields(item, ['id', 'name', 'pricePerKg']) &&
+        hasRequiredFields(item, ['id', 'name', 'pricePerKg']) &&
+        item.id is string &&
+        item.id in ['cuci-setrika', 'cuci-kering', 'setrika'] &&
+        validStringLength(item, 'name', 1, 100) &&
+        item.pricePerKg is int &&
+        item.pricePerKg >= 0;
+    }
+
+    function isValidTariffConfig(data) {
+      return hasOnlyAllowedFields(data, ['services', 'expressFee', 'discountPercent']) &&
+        hasRequiredFields(data, ['services', 'expressFee', 'discountPercent']) &&
+        data.services is list &&
+        data.services.size() == 3 &&
+        isValidTariffService(data.services[0]) &&
+        isValidTariffService(data.services[1]) &&
+        isValidTariffService(data.services[2]) &&
+        data.services[0].id != data.services[1].id &&
+        data.services[0].id != data.services[2].id &&
+        data.services[1].id != data.services[2].id &&
+        data.expressFee is int && data.expressFee >= 0 &&
+        data.discountPercent is int && data.discountPercent >= 0 && data.discountPercent <= 100;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Cashier allowlist records are provisioned by an administrator in Firebase Console.
+    match /cashiers/{email} {
+      allow get: if isAuthenticated() && request.auth.token.email == email;
+      allow list, create, update, delete: if false;
+    }
+
+    // Private cashier transaction ledger
+    match /transactions/{transactionId} {
+      allow read: if isCashier();
+      allow create: if isCashier() && isValidTransactionCreate(transactionId);
+      allow update: if isCashier() && isValidTransactionUpdate(transactionId);
+      allow delete: if false;
+    }
+
+    // Public 6-digit order tracking (get only for unauthenticated; list/writes for cashiers)
+    match /tracking/{trackingCode} {
+      allow get: if trackingCode.matches('^[0-9]{6}$');
+      allow list: if isCashier();
+      allow create: if isCashier() && isValidTracking(trackingCode, request.resource.data);
+      allow update: if isCashier() && isValidTrackingUpdate(trackingCode);
+      allow delete: if false;
+    }
+
+    // Tariff configuration (strictly settings/tariffs)
+    match /settings/{docId} {
+      allow read: if docId == 'tariffs' && isCashier();
+      allow create, update: if docId == 'tariffs' && isCashier() && isValidTariffConfig(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Default deny all other paths and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

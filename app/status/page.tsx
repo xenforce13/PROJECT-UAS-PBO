@@ -6,9 +6,6 @@ export const metadata: Metadata = {
   description: "Lihat status pengerjaan cucian Anda di Londri Kece.",
 };
 
-export const instant = false;
-
-export default async function TrackingPage({ params }: PageProps<"/status/[code]">) {
-  const { code } = await params;
-  return <TrackingStatus code={code} />;
+export default function TrackingPage() {
+  return <TrackingStatus />;
 }

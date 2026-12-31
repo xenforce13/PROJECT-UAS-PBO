@@ -1,21 +1,34 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import { fetchPublicTracking, type PublicTracking } from "@/lib/firestore-laundry";
 
-type Tracking = { customerName: string; status: "Diproses" | "Selesai"; serviceName: string; createdAt: string };
+function resolveTrackingCode(): string {
+  if (typeof window === "undefined") return "";
+  const queryCode = new URLSearchParams(window.location.search).get("code")?.trim() ?? "";
+  if (queryCode) return queryCode;
+  const match = window.location.pathname.match(/\/status\/([^/?#]+)/);
+  return match ? decodeURIComponent(match[1]).trim() : "";
+}
 
-export default function TrackingStatus({ code }: { code: string }) {
-  const [tracking, setTracking] = useState<Tracking | null>(null);
+export default function TrackingStatus() {
+  const [code, setCode] = useState("");
+  const [tracking, setTracking] = useState<PublicTracking | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [checkedAt, setCheckedAt] = useState("");
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (targetCode?: string) => {
+    const activeCode = (targetCode ?? code) || resolveTrackingCode();
+    if (!activeCode) {
+      setError("Kode pelacakan tidak ditemukan.");
+      setLoading(false);
+      return;
+    }
     try {
-      const response = await fetch(`/api/track/${encodeURIComponent(code)}`, { cache: "no-store" });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.message ?? "Status cucian belum dapat dimuat.");
+      const data = await fetchPublicTracking(activeCode);
       setTracking(data);
       setError("");
       setCheckedAt(new Intl.DateTimeFormat("id-ID", { hour: "2-digit", minute: "2-digit" }).format(new Date()));
@@ -27,8 +40,14 @@ export default function TrackingStatus({ code }: { code: string }) {
   }, [code]);
 
   useEffect(() => {
-    const initial = window.setTimeout(() => { void refresh(); }, 0);
-    const interval = window.setInterval(() => { void refresh(); }, 30_000);
+    const resolved = resolveTrackingCode();
+    const initial = window.setTimeout(() => {
+      setCode(resolved);
+      void refresh(resolved);
+    }, 0);
+    const interval = window.setInterval(() => {
+      void refresh(resolved);
+    }, 30_000);
     return () => {
       window.clearTimeout(initial);
       window.clearInterval(interval);
@@ -77,7 +96,7 @@ export default function TrackingStatus({ code }: { code: string }) {
         </div>
       </>}
     </section>
-    <a className="tracking-lookup-link" href="/cek-status"><span aria-hidden="true">←</span> Cek status dengan kode lain</a>
+    <Link className="tracking-lookup-link" href="/cek-status"><span aria-hidden="true">←</span> Cek status dengan kode lain</Link>
     <p className="tracking-footer"><span aria-hidden="true">♡</span> Terima kasih telah mempercayakan pakaian Anda kepada Londri Kece.</p>
   </main>;
 }

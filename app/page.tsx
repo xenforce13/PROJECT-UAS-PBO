@@ -1,12 +1,23 @@
 "use client";
 
+import { FirebaseError } from "firebase/app";
+import { onAuthStateChanged, signOut } from "firebase/auth";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import QRCode from "qrcode";
+import { getFirebaseAuth } from "@/lib/firebase";
+import { hasCashierAccess } from "@/lib/cashier-access";
+import {
+  createTransactionInFirestore,
+  fetchTariffs,
+  fetchTransactions,
+  saveTariffsToFirestore,
+  updateTransactionStatusInFirestore,
+} from "@/lib/firestore-laundry";
 import type { ServiceId, TariffConfig, Transaction } from "@/lib/types";
-import { calculatePrice } from "@/lib/pricing";
+import { calculateDiscount, calculatePrice } from "@/lib/pricing";
 
 type PageId = "dashboard" | "kasir" | "queue" | "history" | "report" | "settings";
 type Notice = { message: string; type: "success" | "error" };
@@ -32,6 +43,7 @@ const dateKey = (value: string | Date) => {
 const todayString = () => dateKey(new Date());
 const monthStart = () => `${todayString().slice(0, 7)}-01`;
 const amountOf = (items: Transaction[]) => items.reduce((sum, item) => sum + Number(item.total || 0), 0);
+const subtotalOf = (item: Transaction) => item.subtotal ?? item.total + (item.discountAmount ?? 0);
 const csvCell = (value: unknown) => {
   const text = String(value ?? "");
   const safe = /^[\t\r ]*[=+\-@]/.test(text) ? `'${text}` : text;
@@ -103,35 +115,87 @@ export default function Home() {
   const [payment, setPayment] = useState<Transaction | null>(null);
   const [paymentMethod, setPaymentMethod] = useState("Tunai");
   const [rateDraft, setRateDraft] = useState<TariffConfig | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cashierEmail, setCashierEmail] = useState("");
   const detailDialog = useRef<HTMLDialogElement>(null);
   const paymentDialog = useRef<HTMLDialogElement>(null);
   const trackingDialog = useRef<HTMLDialogElement>(null);
   const [trackingReceipt, setTrackingReceipt] = useState<TrackingReceipt | null>(null);
 
   const refresh = useCallback(async () => {
-    const [txResponse, tariffResponse] = await Promise.all([fetch("/api/transactions"), fetch("/api/tariffs")]);
-    if (!txResponse.ok || !tariffResponse.ok) throw new Error("Data laundry belum dapat dimuat.");
-    const [txData, tariffData] = await Promise.all([txResponse.json(), tariffResponse.json()]);
-    setTransactions(Array.isArray(txData.transactions) ? txData.transactions : []);
-    setTariffs(tariffData.tariffs ?? null);
-    setRateDraft(tariffData.tariffs ?? null);
+    const [txItems, tariffConfig] = await Promise.all([fetchTransactions(), fetchTariffs()]);
+    setTransactions(txItems);
+    setTariffs(tariffConfig);
+    setRateDraft(tariffConfig);
   }, []);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      const currentDay = todayString();
-      const start = `${currentDay.slice(0, 7)}-01`;
-      setToday(currentDay);
-      setHistoryStart(start);
-      setHistoryEnd(currentDay);
-      setAppliedHistory({ start, end: currentDay });
-      setReportStart(start);
-      setReportEnd(currentDay);
-      setAppliedReport({ start, end: currentDay });
-      refresh().catch((error: unknown) => setNotice({ message: error instanceof Error ? error.message : "Data laundry belum dapat dimuat.", type: "error" }));
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [refresh]);
+    const auth = getFirebaseAuth();
+    let active = true;
+    function redirectToLogin() {
+      void signOut(auth).then(() => {
+        if (active) router.replace("/login");
+      }).catch((error: unknown) => {
+        if (active) {
+          setNotice({
+            message: error instanceof Error ? error.message : "Sesi kasir belum dapat diakhiri.",
+            type: "error",
+          });
+        }
+      });
+    }
+
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (!active) return;
+      if (!user) {
+        setCashierEmail("");
+        setAuthReady(true);
+        router.replace("/login");
+        return;
+      }
+      setAuthReady(false);
+      void hasCashierAccess(user).then((allowed) => {
+        if (!active) return;
+        if (!allowed) {
+          setCashierEmail("");
+          redirectToLogin();
+          return;
+        }
+        setCashierEmail(user.email ?? "Kasir");
+        setAuthReady(true);
+        const currentDay = todayString();
+        const start = `${currentDay.slice(0, 7)}-01`;
+        setToday(currentDay);
+        setHistoryStart(start);
+        setHistoryEnd(currentDay);
+        setAppliedHistory({ start, end: currentDay });
+        setReportStart(start);
+        setReportEnd(currentDay);
+        setAppliedReport({ start, end: currentDay });
+        refresh().catch((error: unknown) => {
+          if (error instanceof FirebaseError && error.code === "permission-denied") {
+            redirectToLogin();
+            return;
+          }
+          if (active) {
+            setNotice({ message: error instanceof Error ? error.message : "Data laundry belum dapat dimuat.", type: "error" });
+          }
+        });
+      }).catch((error: unknown) => {
+        if (!active) return;
+        setCashierEmail("");
+        setNotice({
+          message: error instanceof Error ? error.message : "Akses kasir belum dapat diverifikasi.",
+          type: "error",
+        });
+        redirectToLogin();
+      });
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [refresh, router]);
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(null), 3500);
@@ -178,10 +242,8 @@ export default function Home() {
 
   async function logout() {
     try {
-      const response = await fetch("/api/auth/logout", { method: "POST" });
-      if (!response.ok) throw new Error("Sesi belum dapat diakhiri.");
+      await signOut(getFirebaseAuth());
       router.replace("/login");
-      router.refresh();
     } catch (error) {
       setNotice({ message: error instanceof Error ? error.message : "Sesi belum dapat diakhiri.", type: "error" });
     }
@@ -189,15 +251,10 @@ export default function Home() {
 
   async function createTransaction(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!tariffs) return;
     setSaving(true);
     try {
-      const response = await fetch("/api/transactions", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...draft, weight: draft.weight }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.message ?? "Transaksi belum dapat disimpan.");
-      const transaction = data.transaction as Transaction;
+      const transaction = await createTransactionInFirestore({ ...draft, weight: draft.weight }, tariffs);
       if (!transaction.trackingCode) throw new Error("Transaksi tersimpan, tetapi kode pelacakan belum tersedia. Muat ulang antrean untuk memeriksa transaksi.");
       setDraft({ customerName: "", phone: "", serviceId: "cuci-kering", weight: "", express: false, notes: "" });
       setPage("queue");
@@ -228,13 +285,8 @@ export default function Home() {
   async function updateStatus(item: Transaction, field: "workStatus" | "paymentStatus", method?: string) {
     setBusyId(item.id);
     try {
-      const response = await fetch(`/api/transactions/${encodeURIComponent(item.id)}`, {
-        method: "PATCH", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ field, value: field === "workStatus" ? "Selesai" : "Lunas", ...(method ? { paymentMethod: method } : {}) }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.message ?? "Status belum berhasil diperbarui.");
-      setTransactions((items) => items.map((transaction) => transaction.id === item.id ? data.transaction : transaction));
+      const updated = await updateTransactionStatusInFirestore(item, field, method);
+      setTransactions((items) => items.map((transaction) => transaction.id === item.id ? updated : transaction));
       paymentDialog.current?.close();
       setPayment(null);
       setNotice({ message: `${item.id}: status berhasil diperbarui.`, type: "success" });
@@ -245,8 +297,8 @@ export default function Home() {
 
   function exportCsv(source: "history" | "report" | "dashboard") {
     const items = source === "history" ? filteredHistory : reportItems;
-    const columns = ["ID Transaksi", "Tanggal", "Nama Pelanggan", "WhatsApp", "Jenis Layanan", "Berat (kg)", "Ekspres", "Tarif/kg", "Biaya Ekspres", "Total", "Status Pengerjaan", "Status Pembayaran", "Metode Bayar", "Catatan"];
-    const rows = items.map((item) => [item.id, item.createdAt, item.customerName, item.phone, serviceName(item, tariffs), item.weight, item.express ? "Ya" : "Tidak", item.unitRate ?? tariffs?.services.find((service) => service.id === item.serviceId)?.pricePerKg, item.expressFee ?? (item.express ? tariffs?.expressFee : 0), item.total, item.workStatus, item.paymentStatus, item.paymentMethod, item.notes]);
+    const columns = ["ID Transaksi", "Tanggal", "Nama Pelanggan", "WhatsApp", "Jenis Layanan", "Berat (kg)", "Ekspres", "Tarif/kg", "Biaya Ekspres", "Subtotal", "Diskon (%)", "Diskon (Rp)", "Total", "Status Pengerjaan", "Status Pembayaran", "Metode Bayar", "Catatan"];
+    const rows = items.map((item) => [item.id, item.createdAt, item.customerName, item.phone, serviceName(item, tariffs), item.weight, item.express ? "Ya" : "Tidak", item.unitRate ?? tariffs?.services.find((service) => service.id === item.serviceId)?.pricePerKg, item.expressFee ?? (item.express ? tariffs?.expressFee : 0), subtotalOf(item), item.discountPercent ?? 0, item.discountAmount ?? 0, item.total, item.workStatus, item.paymentStatus, item.paymentMethod, item.notes]);
     const blob = new Blob(["\uFEFF", [columns, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -271,11 +323,9 @@ export default function Home() {
     if (!rateDraft) return;
     setSaving(true);
     try {
-      const response = await fetch("/api/tariffs", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rateDraft) });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.message ?? "Pengaturan tarif belum berhasil disimpan.");
-      setTariffs(data.tariffs);
-      setRateDraft(data.tariffs);
+      const saved = await saveTariffsToFirestore(rateDraft);
+      setTariffs(saved);
+      setRateDraft(saved);
       setNotice({ message: "Pengaturan tarif berhasil disimpan.", type: "success" });
     } catch (error) {
       setNotice({ message: error instanceof Error ? error.message : "Pengaturan tarif belum berhasil disimpan.", type: "error" });
@@ -283,8 +333,10 @@ export default function Home() {
   }
 
   const weightNumber = Number(draft.weight.replace(",", "."));
-  const estimatedTotal = tariffs && Number.isFinite(weightNumber) && weightNumber > 0
+  const estimatedSubtotal = tariffs && Number.isFinite(weightNumber) && weightNumber > 0
     ? calculatePrice(weightNumber, draft.serviceId, draft.express, tariffs) : (draft.express ? tariffs?.expressFee ?? 0 : 0);
+  const estimatedDiscount = tariffs ? calculateDiscount(estimatedSubtotal, tariffs.discountPercent) : 0;
+  const estimatedTotal = estimatedSubtotal - estimatedDiscount;
   const selectedRate = tariffs?.services.find((service) => service.id === draft.serviceId)?.pricePerKg ?? 0;
   const dateLabel = today ? new Intl.DateTimeFormat("id-ID", { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(new Date(`${today}T12:00:00`)).toUpperCase() : "";
   const recent = [...transactions].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 3);
@@ -366,8 +418,16 @@ export default function Home() {
     </svg></div>;
   }
 
+  if (!authReady || !cashierEmail) {
+    return <main className="login-page"><section className="login-card">
+      {notice?.type === "error"
+        ? <p className="login-error" role="alert">{notice.message}</p>
+        : <p className="login-description" role="status">Memeriksa sesi kasir...</p>}
+    </section></main>;
+  }
+
   return <div className="app-shell">
-    <header className="topbar"><div className="brand"><Image className="brand-mark" src="/laundry-logo.png" alt="Logo Londri Kece" width={60} height={60} priority /><div><div className="brand-name">Londri Kece</div><div className="brand-tagline">Bersih, Wangi, Harga Terjangkau</div></div></div><div className="profile"><span className="profile-avatar"><Image src="/laundry-logo.png" alt="" width={32} height={32} /></span><span>Kasir</span><button className="logout-button" type="button" onClick={() => void logout()}>Keluar</button></div></header>
+    <header className="topbar"><div className="brand"><Image className="brand-mark" src="/laundry-logo.png" alt="Logo Londri Kece" width={60} height={60} priority /><div><div className="brand-name">Londri Kece</div><div className="brand-tagline">Bersih, Wangi, Harga Terjangkau</div></div></div><div className="profile"><span className="profile-avatar"><Image src="/laundry-logo.png" alt="" width={32} height={32} /></span><span>{cashierEmail}</span><button className="logout-button" type="button" onClick={() => void logout()}>Keluar</button></div></header>
     <div className="layout">
       <aside className="sidebar"><div className="nav-label">Menu utama</div><nav className="nav-list" aria-label="Navigasi utama">
         {navigation.map((item) => <button key={item.id} className={`nav-item ${page === item.id ? "active" : ""}`} onClick={() => navigate(item.id)} aria-current={page === item.id ? "page" : undefined}><span className="nav-icon" aria-hidden="true">{item.icon}</span><span>{item.label}</span>{item.id === "queue" && <span className="nav-count">{transactions.filter((transaction) => transaction.workStatus === "Diproses").length}</span>}</button>)}
@@ -400,7 +460,7 @@ export default function Home() {
               <div className="field"><label htmlFor="weight-input">Berat Pakaian (kg) <span aria-hidden="true">*</span></label><div className="transaction-input-wrap has-suffix"><span className="transaction-input-icon">⚖</span><input className="input" id="weight-input" inputMode="decimal" maxLength={12} placeholder="Masukkan berat pakaian" value={draft.weight} onChange={(event) => setDraft({ ...draft, weight: event.target.value })} required /><span className="input-suffix">kg</span></div><small>Maksimal dua angka di belakang koma, contoh: 3,45.</small></div>
               <div className="field"><label htmlFor="notes-input">Catatan <span className="help">(opsional)</span></label><div className="transaction-input-wrap textarea-wrap"><span className="transaction-input-icon">▤</span><textarea className="textarea" id="notes-input" maxLength={250} placeholder="Tambahkan catatan jika ada..." value={draft.notes} onChange={(event) => setDraft({ ...draft, notes: event.target.value })} /></div></div>
               <div className="check-row"><input id="express-input" type="checkbox" checked={draft.express} onChange={(event) => setDraft({ ...draft, express: event.target.checked })} /><label htmlFor="express-input">Layanan Express<small>Tambah biaya {money.format(tariffs?.expressFee ?? 0)} per transaksi</small></label></div>
-            </div><aside className="transaction-summary" aria-live="polite"><div className="transaction-summary-heading"><span>▤</span><h2>Ringkasan Pesanan</h2></div><div className="transaction-summary-body"><div className="summary-row"><span>Jenis Layanan</span><strong className="summary-service">{tariffs?.services.find((service) => service.id === draft.serviceId)?.name ?? "Pilih layanan"}</strong></div><div className="summary-row"><span>Berat Pakaian</span><strong>{draft.weight || "0"} kg</strong></div><div className="summary-row"><span>Tarif per Kg</span><strong>{money.format(selectedRate)}</strong></div><div className="summary-row"><span>Biaya Express</span><strong>{money.format(draft.express ? tariffs?.expressFee ?? 0 : 0)}</strong></div><div className="summary-total"><span>Total Biaya</span><strong>{money.format(estimatedTotal)}</strong></div></div></aside></div>
+            </div><aside className="transaction-summary" aria-live="polite"><div className="transaction-summary-heading"><span>▤</span><h2>Ringkasan Pesanan</h2></div><div className="transaction-summary-body"><div className="summary-row"><span>Jenis Layanan</span><strong className="summary-service">{tariffs?.services.find((service) => service.id === draft.serviceId)?.name ?? "Pilih layanan"}</strong></div><div className="summary-row"><span>Berat Pakaian</span><strong>{draft.weight || "0"} kg</strong></div><div className="summary-row"><span>Tarif per Kg</span><strong>{money.format(selectedRate)}</strong></div><div className="summary-row"><span>Biaya Express</span><strong>{money.format(draft.express ? tariffs?.expressFee ?? 0 : 0)}</strong></div><div className="summary-row"><span>Subtotal</span><strong>{money.format(estimatedSubtotal)}</strong></div><div className="summary-row"><span>Diskon ({tariffs?.discountPercent ?? 0}%)</span><strong>-{money.format(estimatedDiscount)}</strong></div><div className="summary-total"><span>Total Biaya</span><strong>{money.format(estimatedTotal)}</strong></div></div></aside></div>
               <div className="transaction-actions"><button className="button button-quiet" type="reset" onClick={() => setDraft({ customerName: "", phone: "", serviceId: "cuci-kering", weight: "", express: false, notes: "" })}>↻ &nbsp; Reset</button><button className="button button-primary" type="submit" disabled={saving || !tariffs}>▣ &nbsp; {saving ? "Menyimpan..." : "Simpan Transaksi"}</button></div>
             </form></section>
         </>}
@@ -422,12 +482,12 @@ export default function Home() {
 
         {page === "report" && <><PageHeading eyebrow="Analitik" title="Rekap Laporan" description="Ringkasan transaksi dan pembayaran dalam periode pilihan." /><section className="card card-pad"><div className="toolbar"><div className="field"><label htmlFor="report-start">Tanggal mulai</label><input className="input" type="date" id="report-start" value={reportStart} onChange={(event) => setReportStart(event.target.value)} /></div><div className="field"><label htmlFor="report-end">Tanggal akhir</label><input className="input" type="date" id="report-end" value={reportEnd} onChange={(event) => setReportEnd(event.target.value)} /></div><button className="button button-primary" onClick={() => applyDateRange(reportStart, reportEnd, "report")}>Tampilkan</button><button className="button button-quiet" onClick={() => exportCsv("report")}>⇩ Ekspor CSV</button></div><div className="report-summary"><div className="report-stat"><span>Nilai transaksi</span><strong>{money.format(amountOf(reportItems))}</strong></div><div className="report-stat"><span>Pembayaran lunas</span><strong>{money.format(amountOf(reportItems.filter((item) => item.paymentStatus === "Lunas")))}</strong></div><div className="report-stat"><span>Belum dibayar</span><strong>{money.format(amountOf(reportItems.filter((item) => item.paymentStatus === "Belum Bayar")))}</strong></div></div><div className="section-heading"><div><h2>Aktivitas 7 hari terakhir</h2><p>Nilai transaksi berdasarkan tanggal nota dibuat.</p></div></div>{makeChart(transactions)}<div className="dashboard-lower"><div><h2>Ringkasan layanan</h2><div className="table-wrap"><table><thead><tr><th>Layanan</th><th>Transaksi</th><th>Nilai</th></tr></thead><tbody>{serviceSummary(reportItems).map((item) => <tr key={item.id}><td>{item.name}</td><td>{item.count}</td><td>{money.format(item.total)}</td></tr>)}</tbody></table></div></div><div><h2>Status pengerjaan</h2><div className="report-stat"><span>Selesai</span><strong>{reportItems.filter((item) => item.workStatus === "Selesai").length} transaksi</strong></div><div className="report-stat" style={{ marginTop: 10 }}><span>Diproses</span><strong>{reportItems.filter((item) => item.workStatus === "Diproses").length} transaksi</strong></div></div></div><p className="footer-note">Laporan menghitung nilai transaksi pada tanggal nota dibuat. Nilai lunas dan belum dibayar dipisahkan berdasarkan status pembayaran saat ini.</p></section></>}
 
-        {page === "settings" && <><PageHeading eyebrow="Konfigurasi" title="Pengaturan Tarif" description="Atur tarif per kilogram dan biaya layanan ekspres." />{rateDraft && <form className="settings-grid" onSubmit={saveRates}><section className="card"><div className="settings-section-heading"><span className="settings-icon">◈</span><h2>Tarif layanan</h2></div><p className="intro">Tarif baru hanya berlaku untuk transaksi berikutnya. Nilai transaksi yang sudah tersimpan tidak berubah.</p>{rateDraft.services.map((service) => <div className="service-rate" key={service.id}><div><strong>{service.name}</strong><small>Tarif per kilogram</small></div><label className="rate-input"><span>Rp</span><input type="number" min="0" step="500" value={service.pricePerKg} aria-label={`Tarif ${service.name} per kilogram`} onChange={(event) => setRateDraft({ ...rateDraft, services: rateDraft.services.map((item) => item.id === service.id ? { ...item, pricePerKg: Number(event.target.value) } : item) })} /></label></div>)}</section><section className="card"><div className="settings-section-heading"><span className="settings-icon">✦</span><h2>Biaya tambahan</h2></div><p className="intro">Biaya ekspres ditambahkan sekali per transaksi, bukan dikalikan berat.</p><div className="service-rate"><div><strong>Layanan ekspres</strong><small>Biaya tambahan per transaksi</small></div><label className="rate-input"><span>Rp</span><input type="number" min="0" step="500" value={rateDraft.expressFee} aria-label="Biaya layanan ekspres" onChange={(event) => setRateDraft({ ...rateDraft, expressFee: Number(event.target.value) })} /></label></div><div className="settings-save"><button className="button button-primary" type="submit" disabled={saving}>{saving ? "Menyimpan..." : "Simpan Pengaturan"}</button></div><p className="footer-note">Tarif usaha yang disimpan akan digunakan untuk transaksi berikutnya.</p></section></form>}</>}
+        {page === "settings" && <><PageHeading eyebrow="Konfigurasi" title="Pengaturan Tarif" description="Atur tarif layanan, biaya ekspres, dan diskon transaksi." />{rateDraft && <form className="settings-grid" onSubmit={saveRates}><section className="card"><div className="settings-section-heading"><span className="settings-icon">◈</span><h2>Tarif layanan</h2></div><p className="intro">Tarif baru hanya berlaku untuk transaksi berikutnya. Nilai transaksi yang sudah tersimpan tidak berubah.</p>{rateDraft.services.map((service) => <div className="service-rate" key={service.id}><div><strong>{service.name}</strong><small>Tarif per kilogram</small></div><label className="rate-input"><span>Rp</span><input type="number" min="0" step="500" value={service.pricePerKg} aria-label={`Tarif ${service.name} per kilogram`} onChange={(event) => setRateDraft({ ...rateDraft, services: rateDraft.services.map((item) => item.id === service.id ? { ...item, pricePerKg: Number(event.target.value) } : item) })} /></label></div>)}</section><section className="card"><div className="settings-section-heading"><span className="settings-icon">✦</span><h2>Biaya tambahan & diskon</h2></div><p className="intro">Biaya ekspres ditambahkan sekali per transaksi. Diskon persentase diterapkan otomatis pada subtotal transaksi baru.</p><div className="service-rate"><div><strong>Layanan ekspres</strong><small>Biaya tambahan per transaksi</small></div><label className="rate-input"><span>Rp</span><input type="number" min="0" step="500" value={rateDraft.expressFee} aria-label="Biaya layanan ekspres" onChange={(event) => setRateDraft({ ...rateDraft, expressFee: Number(event.target.value) })} /></label></div><div className="service-rate"><div><strong>Diskon transaksi</strong><small>Persentase potongan otomatis (0–100%)</small></div><label className="rate-input"><span>%</span><input type="number" min="0" max="100" step="1" value={rateDraft.discountPercent} aria-label="Persentase diskon transaksi" onChange={(event) => setRateDraft({ ...rateDraft, discountPercent: Number(event.target.value) })} /></label></div><div className="settings-save"><button className="button button-primary" type="submit" disabled={saving}>{saving ? "Menyimpan..." : "Simpan Pengaturan"}</button></div><p className="footer-note">Tarif dan diskon hanya berlaku untuk transaksi baru. Nota yang sudah tersimpan tidak berubah.</p></section></form>}</>}
       </main>
     </div>
     <nav className="mobile-nav" aria-label="Navigasi mobile">{navigation.map((item) => <button key={item.id} className={page === item.id ? "active" : ""} onClick={() => navigate(item.id)}><span aria-hidden="true">{item.icon}</span><span>{item.shortLabel}</span></button>)}</nav>
     <dialog ref={detailDialog} id="transaction-detail-dialog" aria-label="Detail transaksi" onClick={(event) => { if (event.target === event.currentTarget) { detailDialog.current?.close(); setDetail(null); } }} onClose={() => setDetail(null)}>
-      {detail && <div className="detail-dialog"><button className="detail-close" aria-label="Tutup detail" onClick={() => detailDialog.current?.close()}>×</button><div className="eyebrow">Detail nota</div><h2>{detail.id}</h2><p className="detail-date">Dibuat {new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" }).format(new Date(detail.createdAt))}</p><div className="detail-grid"><span>Pelanggan</span><strong>{detail.customerName}</strong>{detail.phone && <><span>WhatsApp</span><strong>{detail.phone}</strong></>}<span>Jenis layanan</span><strong>{serviceName(detail, tariffs)}</strong><span>Berat pakaian</span><strong>{Number(detail.weight).toLocaleString("id-ID", { maximumFractionDigits: 2 })} kg</strong><span>Tarif per kg</span><strong>{money.format(detail.unitRate ?? tariffs?.services.find((service) => service.id === detail.serviceId)?.pricePerKg ?? 0)}</strong><span>Layanan ekspres</span><strong>{detail.express ? money.format(detail.expressFee ?? tariffs?.expressFee ?? 0) : "Tidak"}</strong><span>Status pengerjaan</span><strong>{detail.workStatus}</strong><span>Status pembayaran</span><strong>{detail.paymentStatus}</strong>{detail.paymentMethod && <><span>Metode bayar</span><strong>{detail.paymentMethod}</strong></>}{detail.notes && <><span>Catatan</span><strong>{detail.notes}</strong></>}</div><div className="detail-total"><span>Total biaya</span><strong>{money.format(detail.total)}</strong></div><button className="button button-primary detail-done" onClick={() => detailDialog.current?.close()}>Tutup</button></div>}
+      {detail && <div className="detail-dialog"><button className="detail-close" aria-label="Tutup detail" onClick={() => detailDialog.current?.close()}>×</button><div className="eyebrow">Detail nota</div><h2>{detail.id}</h2><p className="detail-date">Dibuat {new Intl.DateTimeFormat("id-ID", { dateStyle: "medium", timeStyle: "short" }).format(new Date(detail.createdAt))}</p><div className="detail-grid"><span>Pelanggan</span><strong>{detail.customerName}</strong>{detail.phone && <><span>WhatsApp</span><strong>{detail.phone}</strong></>}<span>Jenis layanan</span><strong>{serviceName(detail, tariffs)}</strong><span>Berat pakaian</span><strong>{Number(detail.weight).toLocaleString("id-ID", { maximumFractionDigits: 2 })} kg</strong><span>Tarif per kg</span><strong>{money.format(detail.unitRate ?? tariffs?.services.find((service) => service.id === detail.serviceId)?.pricePerKg ?? 0)}</strong><span>Layanan ekspres</span><strong>{detail.express ? money.format(detail.expressFee ?? tariffs?.expressFee ?? 0) : "Tidak"}</strong><span>Subtotal</span><strong>{money.format(subtotalOf(detail))}</strong><span>Diskon ({detail.discountPercent ?? 0}%)</span><strong>-{money.format(detail.discountAmount ?? 0)}</strong><span>Status pengerjaan</span><strong>{detail.workStatus}</strong><span>Status pembayaran</span><strong>{detail.paymentStatus}</strong>{detail.paymentMethod && <><span>Metode bayar</span><strong>{detail.paymentMethod}</strong></>}{detail.notes && <><span>Catatan</span><strong>{detail.notes}</strong></>}</div><div className="detail-total"><span>Total biaya</span><strong>{money.format(detail.total)}</strong></div><button className="button button-primary detail-done" onClick={() => detailDialog.current?.close()}>Tutup</button></div>}
     </dialog>
     <dialog ref={paymentDialog} id="payment-method-dialog" aria-label="Pilih metode pembayaran" onClick={(event) => { if (event.target === event.currentTarget) { paymentDialog.current?.close(); setPayment(null); } }} onClose={() => setPayment(null)}>
       {payment && <div className="detail-dialog"><button className="detail-close" aria-label="Tutup" onClick={() => paymentDialog.current?.close()}>×</button><div className="eyebrow">Pembayaran transaksi</div><h2>{payment.id}</h2><p className="detail-date">Pilih metode pembayaran untuk {payment.customerName}.</p><div className="field"><label htmlFor="payment-method-select">Metode bayar</label><select className="select" id="payment-method-select" value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}>{paymentMethods.map((method) => <option key={method}>{method}</option>)}</select></div><div className="payment-dialog-actions"><button className="button button-quiet" onClick={() => paymentDialog.current?.close()}>Batal</button><button className="button button-primary" disabled={busyId === payment.id} onClick={() => void updateStatus(payment, "paymentStatus", paymentMethod)}>Konfirmasi Lunas</button></div></div>}
@@ -444,6 +504,8 @@ export default function Home() {
           <div><span>Berat pakaian</span><strong>{Number(trackingReceipt.transaction.weight).toLocaleString("id-ID", { maximumFractionDigits: 2 })} kg</strong></div>
           <div><span>Tarif per kg</span><strong>{money.format(trackingReceipt.transaction.unitRate ?? tariffs?.services.find((service) => service.id === trackingReceipt.transaction.serviceId)?.pricePerKg ?? 0)}</strong></div>
           {trackingReceipt.transaction.express && <div><span>Biaya ekspres</span><strong>{money.format(trackingReceipt.transaction.expressFee ?? tariffs?.expressFee ?? 0)}</strong></div>}
+          <div><span>Subtotal</span><strong>{money.format(subtotalOf(trackingReceipt.transaction))}</strong></div>
+          <div><span>Diskon ({trackingReceipt.transaction.discountPercent ?? 0}%)</span><strong>-{money.format(trackingReceipt.transaction.discountAmount ?? 0)}</strong></div>
           <div className="receipt-total"><span>Total</span><strong>{money.format(trackingReceipt.transaction.total)}</strong></div>
           <div><span>Pembayaran</span><strong>{trackingReceipt.transaction.paymentStatus}</strong></div>
         </div>

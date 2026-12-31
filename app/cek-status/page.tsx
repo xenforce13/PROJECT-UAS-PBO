@@ -17,7 +17,7 @@ export default function TrackingLookupPage() {
       return;
     }
     setError("");
-    router.push(`/status/${code}`);
+    router.push(`/status?code=${code}`);
   }
 
   return <main className="tracking-page customer-page">
